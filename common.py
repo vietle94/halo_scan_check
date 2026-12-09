@@ -7,6 +7,7 @@ elevation without being told again.
 import datetime
 import json
 import re
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -16,7 +17,17 @@ DAY_RE = re.compile(r"\d{4}-\d\d-\d\d")
 
 
 def api(path, timeout=120):
-    return json.load(urllib.request.urlopen(f"{API}/{path}", timeout=timeout))
+    """GET a Cloudnet API path; a 4xx answer (e.g. unknown site) stops with its message."""
+    try:
+        return json.load(urllib.request.urlopen(f"{API}/{path}", timeout=timeout))
+    except urllib.error.HTTPError as e:
+        if 400 <= e.code < 500:
+            try:
+                msg = json.loads(e.read()).get("errors", e.reason)
+            except Exception:
+                msg = e.reason
+            raise SystemExit(f"Cloudnet API {path.split('?')[0]}: {msg}")
+        raise
 
 
 def date(s):
@@ -37,6 +48,8 @@ def date_chunks(d0, d1, days=31):
 
 def day_dirs(root, d0=None, d1=None):
     """Sorted YYYY-MM-DD subfolders of root, optionally within [d0, d1]."""
+    if not Path(root).is_dir():
+        raise SystemExit(f"{root} is not a folder")
     out = []
     for p in sorted(Path(root).iterdir()):
         if p.is_dir() and DAY_RE.fullmatch(p.name):
@@ -84,7 +97,7 @@ def is_background_file(filename):
 def load_dataset(folder, required=True):
     p = Path(folder) / DATASET
     if p.exists():
-        return json.loads(p.read_text())
+        return json.loads(p.read_text(encoding="utf-8"))
     if required:
         raise SystemExit(f"{p} not found: create RAWDIR with fetch_vad.py "
                          "(re-running it on an existing RAWDIR only writes this file)")
@@ -102,8 +115,24 @@ def save_dataset(folder, meta):
                                  "use another folder")
         meta = {**old, **meta}
     Path(folder).mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(meta, indent=1, ensure_ascii=False))
+    p.write_text(json.dumps(meta, indent=1, ensure_ascii=False), encoding="utf-8")
     return meta
+
+
+def read_hpl(files):
+    """doppy HaloHpl objects for these files; a file doppy cannot parse (truncated,
+    corrupt) is reported and skipped instead of stopping the run."""
+    import doppy
+    try:
+        return doppy.raw.HaloHpl.from_srcs(files)
+    except Exception:
+        out = []
+        for f in files:
+            try:
+                out += doppy.raw.HaloHpl.from_srcs([f])
+            except Exception as e:
+                print(f"  skipped unreadable file {Path(f).name}: {e}")
+        return out
 
 
 def scan_rays(raw, elev, tol, min_azimuths=4):
@@ -118,8 +147,3 @@ def scan_rays(raw, elev, tol, min_azimuths=4):
         return None
     return sub
 
-
-def label(meta):
-    """Short text for titles, e.g. 'Hyytiälä HALO 46, 1° VAD'."""
-    return (f"{meta.get('name', meta.get('site', ''))} "
-            f"{meta.get('instrument_name', 'Halo')}, {meta['elevation']:g}°").strip()

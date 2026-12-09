@@ -17,16 +17,22 @@ chain doppy uses for its Stare product):
   3. stare._correct_intensity_noise_bias               -> SNR noise-floor correction
   4. stare._compute_beta                                -> attenuated backscatter
   5. noise mask: doppy base mask (range < 90 m, I < 1, non-finite) OR
-     running mean of intensity over 7 range gates of the SAME ray < 1.0035.
-     Single-gate noise SNR has sigma ~0.0025, so the 7-gate mean has sigma ~0.00095
-     and the threshold is ~3.7 sigma. Smoothing is along range only: smoothing
-     across neighbouring rays leaks signal into beams blocked by obstacles.
+     running mean of intensity over 7 range gates of the SAME ray < 1 + 3.7 sigma7,
+     sigma7 = robust std (1.4826 MAD) of that 7-gate mean over doppy's noise gates
+     (stare._locate_noise), estimated per day and scan configuration. The noise
+     depends on pulses per ray: Hyytiala HALO 46 has sigma7 = 0.0012 for its 1-deg
+     VAD (10000 pulses, threshold 1.0045) and 0.0007 for its 5-deg VAD (30000
+     pulses, 1.0025). With too few noise gates the fixed 1.0035 is used. Smoothing
+     is along range only: smoothing across neighbouring rays leaks signal into beams
+     blocked by obstacles.
      doppy's own (21 ray x 3 gate) window and |v|>2 m/s velocity test are meant for
      vertical stare and are not used here (horizontal winds exceed 2 m/s).
 If a day has scans with different range-gate layouts, the layout with the most
 rays is kept and the others are reported. Rays keep their raw (instrument)
-azimuth; average_vad.py detects the azimuth grid and bins them. Days already in
-OUTDIR/cache are skipped.
+azimuth; average_vad.py detects the azimuth grid and bins them. A day already in
+OUTDIR/cache is skipped only if it was made from the same files (names and sizes,
+background files included) with the same settings; otherwise it is redone.
+Unreadable .hpl files are reported and skipped.
 
 usage: python3 process_vad.py RAWDIR OUTDIR [--from-date D --to-date D]
 """
@@ -41,10 +47,13 @@ from doppy import defaults, options
 from doppy.product import stare as S
 
 from common import (date, day_dirs, is_scan_file, is_background_file,
-                    load_dataset, save_dataset, scan_rays)
+                    load_dataset, read_hpl, save_dataset, scan_rays)
 
-SNR_THR = 1.0035
+SNR_THR_DEFAULT = 1.0035  # used when too few noise gates to estimate the noise
+NOISE_K = 3.7             # threshold = 1 + NOISE_K * sigma of the 7-gate mean
+MIN_NOISE_GATES = 10_000
 SMOOTH = (1, 7)  # (rays, gates)
+VERSION = 2      # bump when the processing changes, so old caches are redone
 
 
 def bg_for(day_dir):
@@ -76,6 +85,23 @@ def correct_background(raw, bgfiles):
     return raw, np.array(raw.intensity, dtype=np.float64), False
 
 
+def noise_threshold(raw, intensity, smooth):
+    """1 + NOISE_K * robust std of the 7-gate mean intensity over noise gates."""
+    noise = S._locate_noise(intensity)
+    noise[:, raw.radial_distance <= 90] = False
+    x = smooth[noise & np.isfinite(smooth)]
+    if x.size < MIN_NOISE_GATES:
+        return SNR_THR_DEFAULT
+    sigma7 = 1.4826 * np.median(np.abs(x - np.median(x)))
+    return float(1 + NOISE_K * sigma7)
+
+
+def source_key(hpl, bgfiles, a):
+    """Fingerprint of a day's inputs and settings, to tell whether a cache is current."""
+    files = ";".join(f"{f.name}:{f.stat().st_size}" for f in sorted(hpl + bgfiles))
+    return f"v{VERSION}|tol={a.tol}|pattern={a.pattern}|exclude={a.exclude}|{files}"
+
+
 def process_group(raws, bgfiles):
     raw = (doppy.raw.HaloHpl.merge(raws).sorted_by_time()
            .non_strictly_increasing_timesteps_removed().nans_removed())
@@ -90,15 +116,18 @@ def process_group(raws, bgfiles):
         receiver_bandwidth=defaults.Halo.receiver_bandwidth,
         focus=raw.header.focus_range,
         effective_diameter=defaults.Halo.effective_diameter)
+    smooth = S._uniform_nanmean(intensity, SMOOTH)
+    thr = noise_threshold(raw, intensity, smooth)
     mask = (~np.isfinite(intensity)) | (intensity < 1)
     mask[:, raw.radial_distance < 90] = True
-    mask |= S._uniform_nanmean(intensity, SMOOTH) < SNR_THR
+    mask |= smooth < thr
     mask |= ~np.isfinite(beta)
     return dict(time=raw.time, azimuth=raw.azimuth,
                 elevation=raw.elevation, r=raw.radial_distance,
                 v=raw.radial_velocity.astype(np.float32),
                 snr=snr.astype(np.float32), beta=beta.astype(np.float32),
-                mask=mask, scan_type=raw.header.scan_type, bg_corrected=bg_ok)
+                mask=mask, scan_type=raw.header.scan_type, bg_corrected=bg_ok,
+                snr_threshold=thr)
 
 
 def main():
@@ -124,22 +153,35 @@ def main():
     cache.mkdir(parents=True, exist_ok=True)
     for day in day_dirs(rawdir, a.from_date, a.to_date):
         out = cache / f"{day.name}.npz"
-        if out.exists():
-            continue
         hpl = sorted(f for f in day.iterdir() if is_scan_file(f.name))
         if not hpl:
             continue
+        bgfiles = bg_for(day)
+        key = source_key(hpl, bgfiles, a)
+        if out.exists():
+            with np.load(out) as c:
+                old = str(c["source_key"]) if "source_key" in c else None
+            if old == key:
+                continue
+            print(f"{day.name}: inputs or settings changed since the cache was made; redoing")
         groups = defaultdict(list)
-        for r in doppy.raw.HaloHpl.from_srcs(hpl):
+        n_type = n_noppi = 0
+        for r in read_hpl(hpl):
             st = r.header.scan_type
             if not pat.search(st) or (exc and exc.search(st)):
+                n_type += 1
                 continue
             sub = scan_rays(r, elev, a.tol)
-            if sub is not None:
+            if sub is None:
+                n_noppi += 1
+            else:
                 groups[r.header.mergeable_hash()].append(sub)
-        parts = [p for g in groups.values() if (p := process_group(g, bg_for(day)))]
+        parts = [p for g in groups.values() if (p := process_group(g, bgfiles))]
         if not parts:
-            print(day.name, "no usable data")
+            print(f"{day.name} no usable data ({len(hpl)} files: {n_type} left out by "
+                  f"--pattern/--exclude, {n_noppi} without rays at {elev:g} +- {a.tol:g} deg "
+                  f"over >= 4 azimuths, e.g. RHI or stare)")
+            out.unlink(missing_ok=True)
             continue
         # one range-gate layout per day: keep the layout with the most rays
         layouts = defaultdict(list)
@@ -157,11 +199,17 @@ def main():
         cat["scan_type"] = np.concatenate(
             [[p["scan_type"]] * len(p["time"]) for p in parts])
         bg_ok = all(p["bg_corrected"] for p in parts)
-        np.savez_compressed(out, r=r0, elev=elev, bg_corrected=bg_ok, **cat)
-        print(day.name, len(cat["time"]), "rays",
-              sorted({p["scan_type"] for p in parts}),
+        thr = {p["scan_type"]: round(p["snr_threshold"], 4) for p in parts}
+        tmp = out.with_name(out.stem + ".tmp.npz")
+        np.savez_compressed(tmp, r=r0, elev=elev, bg_corrected=bg_ok, source_key=key,
+                            snr_threshold=max(thr.values()), **cat)
+        tmp.replace(out)  # never leave a half-written cache file
+        print(day.name, len(cat["time"]), "rays, noise threshold", thr,
               "" if bg_ok else "(no background correction)", flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        raise SystemExit("\ninterrupted")

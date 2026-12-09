@@ -22,7 +22,8 @@ with a spread of ~80 m/s (2026-11-20). doppy's 20 m/s neighbour test also looks 
 w, and at 1 deg it masks ~91% of the gates that pass the RMSE test.
 Output is written like Cloudnet's file (uwind, vwind, uwind_raw, vwind_raw on
 height above mean sea level = range * sin(elev) + site altitude, as in doppy and
-Cloudnet; Earth curvature is ignored, ~+8.5 m at 12 km range, which matters at
+Cloudnet but with the measured median elevation instead of whole degrees; Earth
+curvature is ignored, ~+8.5 m at 12 km range, which matters at
 1 deg where the top gate is ~209 m). Plots use cloudnetpy.plotting.generate_figure
 without title/subtitle, like the images on cloudnet.fmi.fi.
 
@@ -47,7 +48,7 @@ import numpy as np
 import doppy
 from doppy.product import wind as W
 
-from common import date, day_dirs, is_scan_file, load_dataset, save_dataset, scan_rays
+from common import date, day_dirs, is_scan_file, load_dataset, read_hpl, save_dataset, scan_rays
 
 PLOT_VARS = ["uwind", "vwind", "uwind_raw", "vwind_raw"]
 
@@ -77,7 +78,7 @@ def fit_uv(raw):
 def compute_wind(hpl_files, elev, tol, pattern, exclude=None, mask_kind="doppy", fit="uvw"):
     """doppy.product.Wind.from_halo_data with the elevation selection replaced."""
     groups = defaultdict(list)
-    for r in doppy.raw.HaloHpl.from_srcs(hpl_files):
+    for r in read_hpl(hpl_files):
         st = r.header.scan_type
         if not pattern.search(st) or (exclude and exclude.search(st)):
             continue
@@ -91,24 +92,33 @@ def compute_wind(hpl_files, elev, tol, pattern, exclude=None, mask_kind="doppy",
            .non_strictly_increasing_timesteps_removed().nans_removed())
 
     scan = W._group_scans_by_azimuth_rotation(raw.time, raw.azimuth)
-    time, elevs, winds, rmses = [], [], [], []
+    time, winds, rmses, bad = [], [], [], 0
     for g in np.unique(scan):
         pick = scan == g
         if pick.sum() < W.MIN_PROFILES_PER_SCAN:
             continue
-        t, e, w, rm = (fit_uv if fit == "uv" else W._compute_wind)(raw[pick])
-        time.append(t); elevs.append(e); winds.append(w[None]); rmses.append(rm[None])
+        try:
+            t, _, w, rm = (fit_uv if fit == "uv" else W._compute_wind)(raw[pick])
+        except ValueError:
+            # doppy rounds elevations to whole degrees and refuses a rotation whose
+            # rays round differently (e.g. 4.49 / 4.51 deg); skip that rotation
+            bad += 1
+            continue
+        time.append(t); winds.append(w[None]); rmses.append(rm[None])
+    if bad:
+        print(f"  {bad} rotations skipped (elevations round to different whole degrees)")
     if not time:
         raise doppy.exceptions.NoDataError("no complete azimuth rotation")
     wind, rmse = np.concatenate(winds), np.concatenate(rmses)
-    if not np.allclose(elevs, elevs[0]):
-        raise ValueError("Elevation is expected to stay same")
+    # height from the measured elevation (doppy uses the elevation rounded to whole
+    # degrees: the same at 70 deg, but ~10 % off at e.g. 4.5 deg)
+    el_used = float(np.round(np.median(raw.elevation), 2))
     if mask_kind == "cloudnet":
         mask = mask_0516(wind, rmse)
     else:
         mask = W._compute_mask(wind, rmse, W._estimate_rmse_threshold(raw))
     return W.Wind(time=np.array(time),
-                  height=raw.radial_distance * np.sin(np.deg2rad(elevs[0])),
+                  height=raw.radial_distance * np.sin(np.deg2rad(el_used)),
                   zonal_wind=wind[:, :, 0], meridional_wind=wind[:, :, 1],
                   vertical_wind=wind[:, :, 2], mask=mask,
                   system_id=raw.header.system_id,
@@ -191,6 +201,8 @@ def main():
             wind, rmse = compute_wind(hpl, elev, a.tol, pat, exc, a.mask, fit)
         except doppy.exceptions.NoDataError as e:
             print(day.name, "no wind:", e); continue
+        except Exception as e:  # one bad day should not stop the others
+            print(day.name, f"failed: {type(e).__name__}: {e}"); continue
         nc = outdir / (f"{day.name.replace('-', '')}_{meta['site']}_wind_el{elev:g}"
                        f"{'_uv' if fit == 'uv' else ''}.nc")
         write_nc(wind, rmse, nc, day.name, meta, elev)
@@ -203,4 +215,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        raise SystemExit("\ninterrupted")

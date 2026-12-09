@@ -40,14 +40,20 @@ from common import (api, date, date_chunks, parse_header, is_scan_file,
 HEAD_BYTES = 8192
 TIMEOUT = 60  # s, per network read
 INSTRUMENT = "halo-doppler-lidar"
+USABLE_STATUS = ("uploaded", "processed")
 
 
 def list_files(site, d0, d1):
+    """Raw-file records that hold data. Cloudnet also lists files whose upload never
+    finished ('created', size 0) and files it rejected ('invalid'); those are dropped."""
     recs = []
     for a, b in date_chunks(d0, d1):
         recs += api(f"raw-files?site={site}&instrument={INSTRUMENT}"
                     f"&dateFrom={a}&dateTo={b}")
-    return recs
+    good = [r for r in recs if r.get("status") in USABLE_STATUS and int(r["size"]) > 0]
+    if len(good) < len(recs):
+        print(f"{len(recs) - len(good)} listed files skipped (status created/invalid or empty)")
+    return good
 
 
 def pick_instrument(recs, pid):
@@ -175,17 +181,20 @@ def main():
             fetch(r, outdir)
 
     done = 0
+    ex = ThreadPoolExecutor(a.workers)
     try:
-        with ThreadPoolExecutor(a.workers) as ex:
-            bg_jobs = [ex.submit(fetch_bg, r) for r in bgs]
-            for r, (scan, el, keep) in zip(scans, ex.map(fetch_one, scans)):
-                headers[r["uuid"]] = [scan, el]
-                done += 1
-                if done % 200 == 0:
-                    print(f"  {done}/{len(scans)} checked", flush=True)
-            for j in bg_jobs:
-                j.result()
-    finally:  # keep header cache even if interrupted
+        bg_jobs = [ex.submit(fetch_bg, r) for r in bgs]
+        for r, (scan, el, keep) in zip(scans, ex.map(fetch_one, scans)):
+            headers[r["uuid"]] = [scan, el]
+            done += 1
+            if done % 200 == 0:
+                print(f"  {done}/{len(scans)} checked", flush=True)
+        for j in bg_jobs:
+            j.result()
+    finally:
+        # on Ctrl-C or an error: drop queued downloads instead of finishing them all,
+        # and keep the header cache of the files checked so far
+        ex.shutdown(wait=True, cancel_futures=True)
         hfile.write_text(json.dumps(headers))
 
     sel, summary = [], Counter()
@@ -204,4 +213,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        raise SystemExit("\ninterrupted")
