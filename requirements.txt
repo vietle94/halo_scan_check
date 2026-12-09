@@ -1,0 +1,9 @@
+# Versions the project was last run and checked with (Python 3.14, Dec 2026).
+# doppy's private functions are used (process_vad.py, wind_vad.py), so a newer
+# doppy may break or change results: upgrade deliberately and re-check.
+doppy==0.5.19
+cloudnetpy==1.98.0
+numpy==2.5.5
+pandas==3.1.2
+matplotlib==3.11.2
+netCDF4==1.7.5.1.post1
